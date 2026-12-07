@@ -60,8 +60,9 @@ runs:
         # settings layout fix, warning before deleting the active theme,
         # global animation redesign and the terminal/editor overhaul that
         # followed it, plus the dependency bumps that cleared npm audit, the
-        # traffic ledger admin UI, and the modular dashboard layout.
-        PINNED_REF: "84f25e69b3a20c3916550003444243177968a46f"
+        # traffic ledger admin UI, the modular dashboard layout, and the
+        # server list search.
+        PINNED_REF: "cd7a57e1ed1a0691372010d31d44709a7c6288aa"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
