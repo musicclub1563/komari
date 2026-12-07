@@ -1,14 +1,23 @@
-name: Attach Release Binaries
+﻿name: Attach Release Binaries
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach binaries for."
+        required: true
+        type: string
 
 permissions:
   contents: write
   packages: write
 
 env:
+  # Lets the same job run from workflow_dispatch when the release event is
+  # missed, without duplicating the matrix.
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   GO_VERSION: "1.27.3"
@@ -17,7 +26,7 @@ env:
 # Releases are isolated per tag: publishing a new tag never cancels another
 # in-flight release.
 concurrency:
-  group: release-${{ github.event.release.tag_name }}
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -153,7 +162,7 @@ jobs:
           if [ "${{ matrix.binary_extension }}" != "" ]; then
             BINARY_NAME=${BINARY_NAME}${{ matrix.binary_extension }}
           fi
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${{ env.RELEASE_TAG }}"
           VERSION_HASH="${{ github.sha }}" # Use commit SHA for hash
           LDFLAGS="-s -w -buildid= -extldflags=-Wl,--gc-sections,--strip-all -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${VERSION_HASH}"
           go build -trimpath -tags "nomsgpack sqlite_omit_load_extension" -ldflags="$LDFLAGS" -o "$BINARY_NAME"
@@ -184,7 +193,7 @@ jobs:
             BINARY_NAME=${BINARY_NAME}.exe
           fi
           # Upload the binary as a release asset using GitHub CLI
-          gh release upload ${{ github.event.release.tag_name }} $BINARY_NAME --repo ${{ github.repository }}
+          gh release upload ${{ env.RELEASE_TAG }} $BINARY_NAME --repo ${{ github.repository }}
         shell: bash
 
   build-and-push-docker:
@@ -222,7 +231,7 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
           is_latest="$(gh api graphql \
             -f 'query=query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isLatest } } }' \
@@ -238,7 +247,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ github.event.release.tag_name }}
+            type=raw,value=${{ env.RELEASE_TAG }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
@@ -259,5 +268,5 @@ jobs:
       - name: Promote Docker latest tag
         if: steps.release.outputs.is_latest == 'true'
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: docker buildx imagetools create --tag "${REGISTRY}/${IMAGE_NAME}:latest" "${REGISTRY}/${IMAGE_NAME}:${TAG}"
