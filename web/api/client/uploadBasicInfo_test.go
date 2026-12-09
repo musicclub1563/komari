@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"net"
 	"testing"
 	"time"
@@ -68,15 +69,19 @@ func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
 		t.Fatalf("create client: %v", err)
 	}
 
-	resp := handleV2RPC(clientUUID, v2.Request{
+	params, err := json.Marshal(map[string]interface{}{
+		"info": map[string]interface{}{
+			"ipv4": "8.8.8.8",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	resp := handleV2RPC(clientUUID, inboundV2Request{
 		JSONRPC: v2.Version,
 		Method:  v2.MethodAgentBasicInfo,
-		Params: map[string]interface{}{
-			"info": map[string]interface{}{
-				"ipv4": "8.8.8.8",
-			},
-		},
-		ID: "basic-info",
+		Params:  params,
+		ID:      "basic-info",
 	}, false, false)
 	if resp.Error != nil {
 		t.Fatalf("v2 basic info failed: %+v", resp.Error)

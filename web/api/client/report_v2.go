@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -53,6 +54,17 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// gzipReaderPool reuses gzip readers across agent reports: each report used to
+// allocate a fresh reader and its buffers.
+var gzipReaderPool sync.Pool
+
+type inboundV2Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	ID      any             `json:"id,omitempty"`
+}
+
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
 
@@ -61,27 +73,43 @@ func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	wire := &countingReader{r: io.LimitReader(r.Body, MaxAgentRequestBodyBytes+1)}
 
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(wire)
-		if err != nil {
+		// 复用 gzip reader，同时保持两侧的字节上限：网络侧只读 wire（有界），
+		// 解压侧只读上限+1，超限立即停止，不会缓冲完整解压结果。
+		zr, _ := gzipReaderPool.Get().(*gzip.Reader)
+		if zr == nil {
+			var err error
+			zr, err = gzip.NewReader(wire)
+			if err != nil {
+				if wire.n > MaxAgentRequestBodyBytes {
+					return nil, errAgentBodyTooLarge
+				}
+				return nil, err
+			}
+		} else if err := zr.Reset(wire); err != nil {
 			if wire.n > MaxAgentRequestBodyBytes {
 				return nil, errAgentBodyTooLarge
 			}
 			return nil, err
 		}
-		defer zr.Close()
 
-		// 再限制解压后的体积：压缩后很小、解压后超限时在读取到上限+1 时
-		// 立即停止，不会缓冲完整解压结果。
 		data, err := io.ReadAll(io.LimitReader(zr, MaxAgentDecompressedBodyBytes+1))
+		if closeErr := zr.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
 		if err != nil {
+			// 压缩体被 wire 上限截断时表现为解压错误：按超限处理而不是当成
+			// 损坏的压缩流，调用方才能返回 413。
 			if wire.n > MaxAgentRequestBodyBytes {
 				return nil, errAgentBodyTooLarge
 			}
 			return nil, err
 		}
-		if int64(len(data)) > MaxAgentDecompressedBodyBytes {
+		if int64(len(data)) > MaxAgentDecompressedBodyBytes || wire.n > MaxAgentRequestBodyBytes {
 			return nil, errAgentBodyTooLarge
 		}
+		// Clear reference to the request body before returning the reader.
+		_ = zr.Reset(bytes.NewReader(nil))
+		gzipReaderPool.Put(zr)
 		return data, nil
 	}
 
@@ -95,18 +123,18 @@ func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	return data, nil
 }
 
-func bindV2Params[T any](raw any, target *T) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return err
+func bindV2Params[T any](raw json.RawMessage, target *T) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	return json.Unmarshal(b, target)
+	return json.Unmarshal(trimmed, target)
 }
 
 // handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
 // transport: HTTP POST bodies refresh the POST presence session, while frames
 // arriving over WebSocket must leave presence to the connection lifecycle.
-func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
+func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -204,7 +232,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
-	var req v2.Request
+	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
 		return
@@ -286,7 +314,7 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
-		var req v2.Request
+		var req inboundV2Request
 		if err := json.Unmarshal(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))
 			continue
