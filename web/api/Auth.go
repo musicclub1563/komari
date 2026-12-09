@@ -1,6 +1,10 @@
 package api
 
 import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -24,14 +28,24 @@ const (
 func IdentityMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		p := IdentifyPrincipal(c)
-		// 身份主体与兼容键(role/uuid/api_key/session/client_uuid)统一由
-		// RefreshPrincipal 写入,长连接复核走同一路径。
-		RefreshPrincipal(c, p)
+		SetPrincipal(c, p)
 
-		if p.Type == rpc.PrincipalUser {
+		// 写入兼容字段。
+		c.Set("role", p.PrimaryRole())
+		switch p.Type {
+		case rpc.PrincipalAPIKey:
+			// 记录 API Key ID 与名称，避免在 Context 中保留明文密钥
+			c.Set("api_key", p.APIKeyID)
+			c.Set("api_key_name", p.APIKeyName)
+			c.Set("uuid", p.APIKeyID)
+		case rpc.PrincipalUser:
 			if session, err := c.Cookie("session_token"); err == nil && session != "" {
+				c.Set("session", session)
 				accounts.UpdateLatest(session, c.Request.UserAgent(), c.ClientIP())
 			}
+			c.Set("uuid", p.UserUUID)
+		case rpc.PrincipalAgent:
+			c.Set("client_uuid", p.ClientUUID)
 		}
 
 		c.Next()
@@ -50,6 +64,42 @@ func RequireRole(allowedRoles ...string) gin.HandlerFunc {
 		}
 		RespondError(c, http.StatusUnauthorized, "Unauthorized.")
 		c.Abort()
+	}
+}
+
+// RequireScope 校验 API Key 调用是否具备指定权限范围；交互式用户会话直接放行。
+func RequireScope(scope string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := GetPrincipal(c)
+		if p == nil {
+			RespondError(c, http.StatusUnauthorized, "Unauthorized.")
+			c.Abort()
+			return
+		}
+		if p.Type == rpc.PrincipalAPIKey && !p.HasScope(scope) {
+			RespondError(c, http.StatusForbidden, "API key lacks required scope: "+scope)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// RequireUserSession 仅允许交互式用户会话访问，拒绝 API Key 凭证。
+func RequireUserSession() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := GetPrincipal(c)
+		if p == nil {
+			RespondError(c, http.StatusUnauthorized, "Unauthorized.")
+			c.Abort()
+			return
+		}
+		if p.Type != rpc.PrincipalUser {
+			RespondError(c, http.StatusForbidden, "This operation requires an interactive user session.")
+			c.Abort()
+			return
+		}
+		c.Next()
 	}
 }
 
@@ -132,12 +182,17 @@ func hasTempAccess(c *gin.Context) bool {
 		return false
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" || tempKey != allowKey {
+	if err != nil || allowKey == "" || len(tempKey) != len(allowKey) || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
 		return false
 	}
 	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
 	return err == nil && expireAt >= time.Now().Unix()
 }
+
+// maxClientTokenProbeBytes bounds how much of a request body the identity
+// stage may inspect while looking for an agent token. The probe is restored to
+// the request stream, so downstream handlers still see the full body.
+const maxClientTokenProbeBytes = 64 << 10
 
 func extractClientToken(c *gin.Context) string {
 	if token := c.Query("token"); token != "" {
@@ -148,20 +203,41 @@ func extractClientToken(c *gin.Context) string {
 		return token
 	}
 
-	// The agent protocol carries the client token in the query string only.
-	// Reading every unauthenticated request body here allowed an anonymous
-	// caller to make the identity middleware buffer an arbitrarily large body
-	// (16 MiB was reproducible) before any handler or size limit applied. The
-	// JSON body fallback was checked against the router: no endpoint extracts a
-	// token from the body, so it is removed rather than replaced with another
-	// unconditional read.
+	// 旧版 agent 仍可能把 token 放在 JSON body 里。这里只读取有界前缀再拼回
+	// 剩余流：既保留兼容性，又不会让匿名请求在身份阶段把任意大的 body
+	// （此前可复现 16 MiB）整包缓冲进内存。
+	if c.Request.Method == http.MethodGet || c.Request.Body == nil {
+		return ""
+	}
+	original := c.Request.Body
+	prefix, err := io.ReadAll(io.LimitReader(original, maxClientTokenProbeBytes))
+	if err != nil {
+		// 读取失败时把已读部分尽量还原，交由后续 handler 报错。
+		c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), original))
+		return ""
+	}
+	c.Request.Body = &restoredBody{
+		Reader: io.MultiReader(bytes.NewReader(prefix), original),
+		Closer: original,
+	}
+
+	var body struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(prefix, &body) == nil {
+		return body.Token
+	}
 	return ""
 }
 
+// restoredBody re-attaches the already-read prefix to the remaining stream and
+// keeps the original closer, so handlers can read and close the body normally.
+type restoredBody struct {
+	io.Reader
+	io.Closer
+}
+
 func isApiKeyValid(apiKey string) bool {
-	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
-	if err != nil || len(apiKeyConfig) < 12 {
-		return false
-	}
-	return apiKey == "Bearer "+apiKeyConfig
+	_, ok := accounts.AuthenticateAPIKey(apiKey, "", false)
+	return ok
 }

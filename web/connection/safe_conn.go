@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"sync"
 	"time"
 
@@ -54,108 +53,80 @@ func Interceptor() FrameInterceptor { return frameInterceptor }
 // forever.
 var errTooManyDroppedFrames = errors.New("too many frames dropped by plugin hooks")
 
-// ErrMessageTooLarge is returned when an inbound message exceeds the limit set
-// with SetReadLimit. The limit is enforced while reading, so an oversized
-// payload is never fully buffered in memory.
-var ErrMessageTooLarge = errors.New("websocket message exceeds read limit")
-
 // maxConsecutiveDroppedFrames bounds the internal re-read loop.
 const maxConsecutiveDroppedFrames = 16
+
+// ErrMessageTooLarge is returned when an inbound message exceeds the limit set
+// with SetReadLimit. The limit is enforced while reading, so an oversized
+// message is rejected before the whole payload is buffered.
+var ErrMessageTooLarge = errors.New("websocket message exceeds read limit")
+
+// writeDeadline caps every frame write so a half-open peer (sleeping laptop,
+// dead reverse proxy) cannot block a writer goroutine forever on a full TCP
+// send buffer.
+const writeDeadline = 10 * time.Second
 
 // SafeConn wraps a websocket connection with a mutex so concurrent writes
 // cannot interleave frames, and funnels every frame through the optional
 // plugin interceptor when one is attached.
 type SafeConn struct {
 	conn *websocket.Conn
-	// mu serializes writes only. It is held across the network write, so no
-	// lifecycle operation (Close in particular) may wait for it.
-	mu sync.Mutex
+	mu   sync.Mutex
+	ID   int64
 
-	// stateMu guards the fields below. It is only ever held for short,
-	// non-blocking sections, which keeps reads and Close independent of a
-	// blocked write.
-	stateMu sync.Mutex
+	// readLimit bounds the decoded payload of one inbound message. It is set
+	// once before the first read, like websocket.Conn.SetReadLimit.
+	readLimit int64
 
-	ID int64
+	// closeOnce / closeDone decouple Close from the write mutex: closing the
+	// underlying socket must never wait for a writer blocked on a half-open
+	// connection, otherwise a stuck write would deadlock every cleanup path.
+	closeOnce sync.Once
+	closeDone chan struct{}
 
-	readLimit    int64
-	writeTimeout time.Duration
-	interceptor  FrameInterceptor
-	info         *ConnInfo
-	closed       bool
+	// hookMu only protects the interceptor attachment, never socket I/O.
+	hookMu      sync.Mutex
+	interceptor FrameInterceptor
+	info        *ConnInfo
 }
-
-// defaultWriteTimeout bounds a single frame write. A peer that stops reading
-// must not keep a writer (and the connection lifecycle behind it) blocked
-// forever.
-const defaultWriteTimeout = 10 * time.Second
 
 func NewSafeConn(conn *websocket.Conn) *SafeConn {
 	return &SafeConn{
-		conn:         conn,
-		mu:           sync.Mutex{},
-		ID:           time.Now().UnixNano(),
-		writeTimeout: defaultWriteTimeout,
-	}
-}
-
-// SetWriteTimeout bounds writes issued through WriteMessage/WriteJSON. A
-// non-positive duration disables the deadline. It must be called before
-// concurrent writes start.
-func (sc *SafeConn) SetWriteTimeout(timeout time.Duration) {
-	sc.stateMu.Lock()
-	defer sc.stateMu.Unlock()
-	sc.writeTimeout = timeout
-}
-
-// WriteJSONWithDeadline encodes v and writes it through the frame hooks with an
-// explicit write deadline.
-func (sc *SafeConn) WriteJSONWithDeadline(v interface{}, deadline time.Time) error {
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(v); err != nil {
-		return err
-	}
-	return sc.writeFrameWithDeadline(websocket.TextMessage, buf.Bytes(), deadline)
-}
-
-// SetReadLimit bounds the size of inbound messages. The limit applies to the
-// decoded payload: gorilla/websocket rejects oversized frames before
-// reassembly, and the reader wrapper in readLimitedMessage additionally counts
-// decompressed bytes. It must be called before the first read.
-func (sc *SafeConn) SetReadLimit(limit int64) {
-	sc.stateMu.Lock()
-	defer sc.stateMu.Unlock()
-	sc.readLimit = limit
-	if limit > 0 {
-		sc.conn.SetReadLimit(limit)
+		conn:      conn,
+		mu:        sync.Mutex{},
+		ID:        time.Now().UnixNano(),
+		closeDone: make(chan struct{}),
 	}
 }
 
 // SetInterceptor attaches the hook provider and the connection identity. It
 // must be called before any frame is read or written.
 func (sc *SafeConn) SetInterceptor(info *ConnInfo, interceptor FrameInterceptor) {
-	sc.stateMu.Lock()
-	defer sc.stateMu.Unlock()
+	sc.hookMu.Lock()
+	defer sc.hookMu.Unlock()
 	sc.info = info
 	sc.interceptor = interceptor
 }
 
-// readLimitedMessage reads one complete message through NextReader while
-// enforcing the configured limit. Reading through a bounded reader (instead of
-// ReadMessage followed by a length check) means an oversized message is
-// rejected before the whole payload is buffered. LimitReader counts the bytes
-// delivered after decompression, so compressed amplification is covered too.
-func (sc *SafeConn) readLimitedMessage() (int, []byte, error) {
+func (sc *SafeConn) hookState() (FrameInterceptor, *ConnInfo) {
+	sc.hookMu.Lock()
+	defer sc.hookMu.Unlock()
+	return sc.interceptor, sc.info
+}
+
+// readMessage reads one complete message, enforcing readLimit on the decoded
+// payload. Reading through a bounded reader (instead of ReadMessage followed
+// by a length check) means an oversized message is rejected before the whole
+// payload is buffered, and counting after decompression covers compressed
+// amplification as well.
+func (sc *SafeConn) readMessage() (int, []byte, error) {
+	limit := sc.readLimit
+	if limit <= 0 {
+		return sc.conn.ReadMessage()
+	}
 	messageType, reader, err := sc.conn.NextReader()
 	if err != nil {
 		return 0, nil, err
-	}
-	sc.stateMu.Lock()
-	limit := sc.readLimit
-	sc.stateMu.Unlock()
-	if limit <= 0 {
-		data, readErr := io.ReadAll(reader)
-		return messageType, data, readErr
 	}
 	data, readErr := io.ReadAll(io.LimitReader(reader, limit+1))
 	if readErr != nil {
@@ -177,13 +148,11 @@ func (sc *SafeConn) readLimitedMessage() (int, []byte, error) {
 // processed frames.
 func (sc *SafeConn) readFrame() (int, []byte, error) {
 	for dropped := 0; ; {
-		messageType, data, err := sc.readLimitedMessage()
+		messageType, data, err := sc.readMessage()
 		if err != nil {
 			return 0, nil, err
 		}
-		sc.stateMu.Lock()
-		interceptor, info := sc.interceptor, sc.info
-		sc.stateMu.Unlock()
+		interceptor, info := sc.hookState()
 		if interceptor == nil || info == nil {
 			return messageType, data, nil
 		}
@@ -199,67 +168,54 @@ func (sc *SafeConn) readFrame() (int, []byte, error) {
 
 // writeFrame runs the wsSend hook chain then writes one frame. A dropped
 // frame is silently skipped; a nil interceptor writes through immediately.
+// Every write carries writeDeadline so a half-open peer fails fast instead of
+// pinning sc.mu (and every control frame / Close behind it) for minutes.
 func (sc *SafeConn) writeFrame(messageType int, data []byte) error {
-	return sc.writeFrameWithDeadline(messageType, data, sc.writeDeadline())
-}
-
-// writeFrameWithDeadline applies deadline (when non-zero) while holding the
-// write mutex, so concurrent writers cannot race on the connection deadline.
-func (sc *SafeConn) writeFrameWithDeadline(messageType int, data []byte, deadline time.Time) error {
+	interceptor, info := sc.hookState()
+	newType, newData := messageType, data
+	if interceptor != nil && info != nil {
+		var drop bool
+		newType, newData, drop = interceptor.OnSend(info, messageType, data)
+		if drop {
+			return nil
+		}
+	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	interceptor, info, closed := sc.state()
-	if closed {
-		return net.ErrClosed
-	}
-	if !deadline.IsZero() {
-		_ = sc.conn.SetWriteDeadline(deadline)
-	}
-	if interceptor == nil || info == nil {
-		return sc.conn.WriteMessage(messageType, data)
-	}
-	newType, newData, drop := interceptor.OnSend(info, messageType, data)
-	if drop {
-		return nil
-	}
-	return sc.conn.WriteMessage(newType, newData)
+	return sc.writeFrameLocked(newType, newData)
 }
 
-// writeDeadline returns the configured per-write deadline.
-func (sc *SafeConn) writeDeadline() time.Time {
-	sc.stateMu.Lock()
-	defer sc.stateMu.Unlock()
-	if sc.writeTimeout <= 0 {
-		return time.Time{}
+func (sc *SafeConn) writeFrameLocked(messageType int, data []byte) error {
+	deadline := time.Now().Add(writeDeadline)
+	if err := sc.conn.SetWriteDeadline(deadline); err != nil {
+		return err
 	}
-	return time.Now().Add(sc.writeTimeout)
-}
-
-// state returns a consistent snapshot of the hook state. stateMu is never
-// held across I/O, so waiting for it while holding mu stays bounded.
-func (sc *SafeConn) state() (FrameInterceptor, *ConnInfo, bool) {
-	sc.stateMu.Lock()
-	defer sc.stateMu.Unlock()
-	return sc.interceptor, sc.info, sc.closed
+	return sc.conn.WriteMessage(messageType, data)
 }
 
 func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {
 	return sc.writeFrame(messageType, data)
 }
 
+// WriteControl sends a control frame after the wsSend hook chain. gorilla
+// serializes control-frame writes through its own channel lock independently
+// of the data writer state, so this path neither takes sc.mu nor spawns a
+// helper goroutine. In particular a slow-but-legal data write cannot arm a
+// delayed force-close of an otherwise healthy connection. A zero deadline is
+// given the same bounded default as data frames; nonzero caller deadlines are
+// honored exactly.
 func (sc *SafeConn) WriteControl(messageType int, data []byte, deadline time.Time) error {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	interceptor, info, closed := sc.state()
-	if closed {
-		return net.ErrClosed
+	interceptor, info := sc.hookState()
+	newType, newData := messageType, data
+	if interceptor != nil && info != nil {
+		var drop bool
+		newType, newData, drop = interceptor.OnSend(info, messageType, data)
+		if drop {
+			return nil
+		}
 	}
-	if interceptor == nil || info == nil {
-		return sc.conn.WriteControl(messageType, data, deadline)
-	}
-	newType, newData, drop := interceptor.OnSend(info, messageType, data)
-	if drop {
-		return nil
+	if deadline.IsZero() {
+		deadline = time.Now().Add(writeDeadline)
 	}
 	return sc.conn.WriteControl(newType, newData, deadline)
 }
@@ -274,28 +230,36 @@ func (sc *SafeConn) WriteJSON(v interface{}) error {
 	return sc.writeFrame(websocket.TextMessage, buf.Bytes())
 }
 
-// Close tears the connection down without waiting for in-flight writes. Writes
-// hold mu while writing to the peer and have no deadline, so closing the socket
-// under mu would let a peer that stops reading block the forced shutdown (and
-// every lifecycle cleanup waiting on it) indefinitely. gorilla permits Close
-// concurrently with reads and writes; closing the socket makes the blocked
-// write return immediately.
+// Close shuts the underlying socket immediately without waiting for the write
+// mutex. A data write blocked in the kernel on a half-open peer must never
+// deadlock session cleanup: closing the socket interrupts that write, after
+// which the writer releases sc.mu on its own. OnClose runs exactly once.
 func (sc *SafeConn) Close() error {
-	sc.stateMu.Lock()
-	interceptor, info := sc.interceptor, sc.info
-	sc.interceptor, sc.info = nil, nil // run OnClose exactly once
-	alreadyClosed := sc.closed
-	sc.closed = true
-	sc.stateMu.Unlock()
-	if alreadyClosed {
-		return nil
-	}
-
-	err := sc.conn.Close()
+	var err error
+	var interceptor FrameInterceptor
+	var info *ConnInfo
+	sc.closeOnce.Do(func() {
+		close(sc.closeDone)
+		sc.hookMu.Lock()
+		interceptor, info = sc.interceptor, sc.info
+		sc.interceptor = nil
+		sc.hookMu.Unlock()
+		err = sc.conn.Close()
+	})
 	if interceptor != nil && info != nil {
 		interceptor.OnClose(info)
 	}
 	return err
+}
+
+// SetReadLimit caps inbound message size. In addition to the gorilla limit
+// (which applies before decompression), reads are bounded on the decoded
+// payload so compressed amplification cannot bypass it.
+func (sc *SafeConn) SetReadLimit(limit int64) {
+	sc.readLimit = limit
+	if limit > 0 {
+		sc.conn.SetReadLimit(limit)
+	}
 }
 
 func (sc *SafeConn) ReadMessage() (int, []byte, error) {

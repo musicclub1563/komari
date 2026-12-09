@@ -4,39 +4,55 @@ import (
 	"testing"
 	"time"
 
+	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
-func TestTerminalCredentialAPIKeyRotation(t *testing.T) {
+func TestTerminalCredentialAPIKeyLifecycle(t *testing.T) {
 	if err := dbcore.Initialize(); err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
-	original, _ := config.GetAs[string](config.ApiKeyKey, "")
-	if err := config.Set(config.ApiKeyKey, "key-1"); err != nil {
-		t.Fatalf("set api key: %v", err)
+	key, _, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID: "terminal-test-user",
+		Name:     "terminal test",
+		Scopes:   []string{rpc.ScopeTerminalAccess},
+	})
+	if err != nil {
+		t.Fatalf("create api key: %v", err)
 	}
-	t.Cleanup(func() { _ = config.Set(config.ApiKeyKey, original) })
+	t.Cleanup(func() { _ = accounts.DeleteAPIKey(key.ID) })
 
-	credential := &terminalCredential{apiKey: "key-1"}
+	credential := &terminalCredential{apiKeyID: key.ID}
 	if !credential.valid() {
-		t.Fatal("credential with matching api key should be valid")
+		t.Fatal("enabled api key should be valid")
 	}
 
-	// 轮换后旧快照必须失效：已建立的终端不能继续沿用旧 Key。
-	if err := config.Set(config.ApiKeyKey, "key-2"); err != nil {
-		t.Fatalf("rotate api key: %v", err)
+	// 禁用后旧快照必须失效：已建立的终端不能继续沿用被撤销的 Key。
+	disabled := false
+	if _, err := accounts.UpdateAPIKey(key.ID, accounts.UpdateAPIKeyInput{Enabled: &disabled}); err != nil {
+		t.Fatalf("disable api key: %v", err)
 	}
 	if credential.valid() {
-		t.Fatal("credential must be invalid after api key rotation")
+		t.Fatal("credential must be invalid after the api key is disabled")
 	}
 
-	// 清空配置后同样视为撤销。
-	if err := config.Set(config.ApiKeyKey, ""); err != nil {
-		t.Fatalf("clear api key: %v", err)
+	// 删除后同样失效。
+	if err := accounts.DeleteAPIKey(key.ID); err != nil {
+		t.Fatalf("delete api key: %v", err)
 	}
 	if credential.valid() {
-		t.Fatal("credential must be invalid when api key is not configured")
+		t.Fatal("credential must be invalid after the api key is deleted")
+	}
+}
+
+func TestTerminalCredentialUnknownAPIKey(t *testing.T) {
+	if err := dbcore.Initialize(); err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	credential := &terminalCredential{apiKeyID: "does-not-exist"}
+	if credential.valid() {
+		t.Fatal("unknown api key id must not be valid")
 	}
 }
 

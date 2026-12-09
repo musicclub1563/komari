@@ -19,8 +19,8 @@ const principalContextKey = "principal"
 // 识别优先级与历史 IdentityMiddleware 一致:API Key > Session > Client Token > 匿名。
 func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 	// 1. API Key(Authorization: Bearer <key>)
-	if isApiKeyValid(c.GetHeader("Authorization")) {
-		return rpc.NewAPIKeyPrincipal()
+	if keyInfo, ok := accounts.AuthenticateAPIKey(c.GetHeader("Authorization"), c.ClientIP(), true); ok {
+		return rpc.NewScopedAPIKeyPrincipal(keyInfo.ID, keyInfo.Name, keyInfo.Scopes)
 	}
 
 	// 2. Session(管理员用户)
@@ -73,11 +73,10 @@ func RefreshPrincipal(c *gin.Context, p *rpc.Principal) {
 
 	switch p.Type {
 	case rpc.PrincipalAPIKey:
-		// 与 IdentityMiddleware 保持一致:记录裸 key 与固定占位 UUID。
-		if auth := c.GetHeader("Authorization"); len(auth) > len("Bearer ") {
-			c.Set("api_key", auth[len("Bearer "):])
-		}
-		c.Set("uuid", "00000000-0000-0000-0000-000000000000")
+		// 与 IdentityMiddleware 保持一致:记录 Key ID/名称，不保留明文密钥。
+		c.Set("api_key", p.APIKeyID)
+		c.Set("api_key_name", p.APIKeyName)
+		c.Set("uuid", p.APIKeyID)
 	case rpc.PrincipalUser:
 		if session, err := c.Cookie("session_token"); err == nil && session != "" {
 			c.Set("session", session)

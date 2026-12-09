@@ -1,14 +1,11 @@
 package terminal
 
 import (
-	"crypto/subtle"
-	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/connection"
@@ -16,26 +13,30 @@ import (
 
 // terminalCredential 是终端连接凭据的独立快照。
 //
-// 仅保存 UserUUID 无法区分“凭据已撤销”，API Key 又共用占位 UUID，所以会话存续
-// 期间必须用建立连接时真正使用的 session token / API key 重新校验。
+// 仅保存 UserUUID 无法区分“凭据已撤销”，API Key 也不能只记占位 UUID，所以
+// 会话存续期间必须用建立连接时真正使用的 session token / API Key ID 重新校验。
 type terminalCredential struct {
 	sessionToken string
-	apiKey       string
+	apiKeyID     string
 	userUUID     string
 }
 
 // valid 重新校验凭据当前是否仍然有效。
-// 会话走 GetSession（含过期检查与过期清理），API Key 与当前配置比对。
+// 会话走 GetSession（含过期检查与过期清理）；API Key 按 ID 重新查库，
+// 失效包括删除、禁用与到期。
 func (c *terminalCredential) valid() bool {
 	if c == nil {
 		return false
 	}
-	if c.apiKey != "" {
-		key, err := config.GetAs[string](config.ApiKeyKey, "")
-		if err != nil || key == "" {
+	if c.apiKeyID != "" {
+		key, err := accounts.GetAPIKeyByID(c.apiKeyID)
+		if err != nil || key == nil || !key.Enabled {
 			return false
 		}
-		return subtle.ConstantTimeCompare([]byte(key), []byte(c.apiKey)) == 1
+		if key.ExpiresAt != nil && !key.ExpiresAt.IsZero() && time.Now().After(*key.ExpiresAt) {
+			return false
+		}
+		return true
 	}
 	if c.sessionToken != "" {
 		uuid, err := accounts.GetSession(c.sessionToken)
@@ -61,21 +62,15 @@ func terminalCredentialRecheckInterval() time.Duration {
 //
 // 终端 handler 返回后 gin.Context 会被复用，后台转发 goroutine 不能持有它；
 // 同时授权必须能追溯到建立连接时实际使用的凭据，而不是 UserUUID（API Key
-// 共用占位 UUID，无法据此判断密钥是否已轮换）。
+// 共用一个主体但各自独立吊销，无法据此判断密钥是否仍有效）。
 func captureTerminalCredential(c *gin.Context) *terminalCredential {
 	p := api.IdentifyPrincipal(c)
 	switch p.Type {
 	case rpc.PrincipalAPIKey:
-		const bearerPrefix = "Bearer "
-		auth := c.GetHeader("Authorization")
-		if !strings.HasPrefix(auth, bearerPrefix) {
+		if p.APIKeyID == "" {
 			return nil
 		}
-		key := strings.TrimSpace(strings.TrimPrefix(auth, bearerPrefix))
-		if key == "" {
-			return nil
-		}
-		return &terminalCredential{apiKey: key}
+		return &terminalCredential{apiKeyID: p.APIKeyID}
 	case rpc.PrincipalUser:
 		token, err := c.Cookie("session_token")
 		if err != nil || token == "" {

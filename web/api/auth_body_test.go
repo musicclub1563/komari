@@ -24,12 +24,16 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func (c *countingReadCloser) Close() error { return nil }
 
-// TestExtractClientTokenDoesNotReadBody guards the identity stage: an anonymous
-// 16 MiB POST used to be fully buffered before any handler or limit applied.
-func TestExtractClientTokenDoesNotReadBody(t *testing.T) {
+// TestExtractClientTokenProbesBodyWithinBound guards the identity stage: a
+// 16 MiB anonymous POST used to be fully buffered before any handler or size
+// limit applied. The body fallback is kept for old agents, but only a bounded
+// prefix may be inspected and the remainder has to stay readable.
+func TestExtractClientTokenProbesBodyWithinBound(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	body := &countingReadCloser{reader: bytes.NewReader(bytes.Repeat([]byte("a"), 16<<20))}
+	const size = 16 << 20
+	payload := bytes.Repeat([]byte("a"), size)
+	body := &countingReadCloser{reader: bytes.NewReader(payload)}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/clients/v2/rpc", nil)
 	c.Request.Body = body
@@ -37,8 +41,16 @@ func TestExtractClientTokenDoesNotReadBody(t *testing.T) {
 	if token := extractClientToken(c); token != "" {
 		t.Fatalf("expected no token from body, got %q", token)
 	}
-	if body.read != 0 {
-		t.Fatalf("identity stage read %d body bytes, want 0", body.read)
+	if body.read > maxClientTokenProbeBytes {
+		t.Fatalf("identity stage read %d body bytes, want at most %d", body.read, maxClientTokenProbeBytes)
+	}
+
+	rest, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		t.Fatalf("read restored body: %v", err)
+	}
+	if len(rest) != size {
+		t.Fatalf("restored body is %d bytes, want %d", len(rest), size)
 	}
 }
 

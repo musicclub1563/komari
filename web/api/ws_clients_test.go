@@ -3,7 +3,6 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
-	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
@@ -19,15 +17,6 @@ import (
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 )
-
-func TestMain(m *testing.M) {
-	gin.SetMode(gin.TestMode)
-	flags.DatabaseType = flags.DatabaseTypeSQLite
-	flags.DatabaseFile = "file:komari_web_api_ws_test?mode=memory&cache=shared"
-	// Initialise the shared test database (also wires config.SetDb).
-	_ = dbcore.GetDBInstance()
-	os.Exit(m.Run())
-}
 
 type clientsStreamResponse struct {
 	Status string `json:"status"`
