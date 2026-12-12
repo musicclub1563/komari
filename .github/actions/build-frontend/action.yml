@@ -61,8 +61,10 @@ runs:
         # global animation redesign and the terminal/editor overhaul that
         # followed it, plus the dependency bumps that cleared npm audit, the
         # traffic ledger admin UI, the modular dashboard layout, and the
-        # server list search, plus the step-up 2FA and multi API key UI.
-        PINNED_REF: "65d7ac801cc25995cae8bec86690fd2d43833d0b"
+        # server list search, plus the step-up 2FA and multi API key UI, the
+        # terminal workbench overhaul with lazy Monaco and HTML preview, and
+        # the IP2Location.io GeoIP option.
+        PINNED_REF: "99a7c04dd51fba6360d925abb63a31facf235c07"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
