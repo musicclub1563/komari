@@ -44,11 +44,8 @@ func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
 		t.Fatalf("enable geoip: %v", err)
 	}
 
-	oldProvider := geoip.CurrentProvider
-	geoip.CurrentProvider = staticGeoIPProvider{name: t.Name(), iso: "SG"}
-	t.Cleanup(func() {
-		geoip.CurrentProvider = oldProvider
-	})
+	restoreGeoIP := geoip.SetProvider(staticGeoIPProvider{name: t.Name(), iso: "SG"})
+	t.Cleanup(restoreGeoIP)
 
 	clientUUID := "client-v2-geoip"
 	now := time.Now().UTC()

@@ -11,7 +11,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -510,7 +509,7 @@ func queryDatabase(ctx context.Context, target, statement string, args []any, li
 	}, nil
 }
 
-func executeDatabase(ctx context.Context, target, statement string, args []any) (sql.Result, metric.Driver, error) {
+func executeDatabase(ctx context.Context, target, statement string, args []any) (sql.Result, metricstore.Driver, error) {
 	switch target {
 	case databaseTargetMain:
 		db, err := dbcore.GetDBInstance().DB()
@@ -518,7 +517,7 @@ func executeDatabase(ctx context.Context, target, statement string, args []any) 
 			return nil, "", err
 		}
 		result, err := db.ExecContext(ctx, statement, args...)
-		return result, metric.DriverSQLite, err
+		return result, metricstore.DriverSQLite, err
 	case databaseTargetMetrics:
 		return metricstore.ExecContext(ctx, statement, args...)
 	default:
@@ -529,13 +528,13 @@ func executeDatabase(ctx context.Context, target, statement string, args []any) 
 func listDatabaseTables(ctx context.Context, target string) (databaseTablesResponse, error) {
 	var (
 		rows         *sql.Rows
-		actualDriver metric.Driver
+		actualDriver metricstore.Driver
 		release      func()
 		err          error
 	)
 	switch target {
 	case databaseTargetMain:
-		statement, err := tableListSQL(metric.DriverSQLite)
+		statement, err := tableListSQL(metricstore.DriverSQLite)
 		if err != nil {
 			return databaseTablesResponse{}, err
 		}
@@ -568,7 +567,7 @@ func listDatabaseTables(ctx context.Context, target string) (databaseTablesRespo
 	return databaseTablesResponse{Database: target, Driver: string(actualDriver), Tables: tables}, nil
 }
 
-func openDatabaseRows(ctx context.Context, target, statement string, args ...any) (*sql.Rows, metric.Driver, func(), error) {
+func openDatabaseRows(ctx context.Context, target, statement string, args ...any) (*sql.Rows, metricstore.Driver, func(), error) {
 	switch target {
 	case databaseTargetMain:
 		db, err := dbcore.GetDBInstance().DB()
@@ -576,7 +575,7 @@ func openDatabaseRows(ctx context.Context, target, statement string, args ...any
 			return nil, "", nil, err
 		}
 		rows, err := db.QueryContext(ctx, statement, args...)
-		return rows, metric.DriverSQLite, func() {}, err
+		return rows, metricstore.DriverSQLite, func() {}, err
 	case databaseTargetMetrics:
 		return metricstore.QueryContext(ctx, statement, args...)
 	default:
@@ -626,13 +625,13 @@ func normalizeDatabaseValue(value any) any {
 	}
 }
 
-func tableListSQL(driver metric.Driver) (string, error) {
+func tableListSQL(driver metricstore.Driver) (string, error) {
 	switch driver {
-	case metric.DriverSQLite:
+	case metricstore.DriverSQLite:
 		return "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", nil
-	case metric.DriverMySQL:
+	case metricstore.DriverMySQL:
 		return "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'", nil
-	case metric.DriverPostgreSQL:
+	case metricstore.DriverPostgreSQL:
 		return "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = current_schema()", nil
 	default:
 		return "", fmt.Errorf("unsupported database driver: %s", driver)

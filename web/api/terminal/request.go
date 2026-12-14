@@ -13,8 +13,20 @@ import (
 	"github.com/komari-monitor/komari/web/api"
 )
 
-func dispatchTerminalRequest(uuid, id string) bool {
-	return agent_runtime.DispatchV2Event(uuid, v2.MethodAgentTerminal, v2.TerminalRequestParams{RequestID: id})
+func parseShellIntegrationQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func dispatchTerminalRequest(uuid, id string, shellIntegration bool) bool {
+	return agent_runtime.DispatchV2Event(uuid, v2.MethodAgentTerminal, v2.TerminalRequestParams{
+		RequestID:        id,
+		ShellIntegration: &shellIntegration,
+	})
 }
 
 func RequestTerminal(c *gin.Context) {
@@ -84,7 +96,7 @@ func RequestTerminal(c *gin.Context) {
 		// 重新附着使用当前请求的凭据，替换掉旧快照；旧 request_id 不能借此
 		// 继续沿用已撤销的凭据。
 		setTerminalCredential(id, conn, captureTerminalCredential(c))
-		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id) {
+		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id, sessionShellIntegrationEnabled(id)) {
 			closeSession(id)
 			return
 		}
@@ -94,15 +106,17 @@ func RequestTerminal(c *gin.Context) {
 
 	// 新建一个终端连接
 	id = utils.GenerateRandomString(32)
+	shellIntegration := parseShellIntegrationQuery(c.Query("shell_integration"))
 	session := &TerminalSession{
-		UserUUID:        userID,
-		UUID:            uuid,
-		Browser:         conn,
-		BrowserClientID: clientID,
-		Agent:           nil,
-		RequesterIp:     c.ClientIP(),
-		CreatedAt:       time.Now(),
-		Credential:      captureTerminalCredential(c),
+		UserUUID:         userID,
+		UUID:             uuid,
+		Browser:          conn,
+		BrowserClientID:  clientID,
+		Agent:            nil,
+		RequesterIp:      c.ClientIP(),
+		CreatedAt:        time.Now(),
+		Credential:       captureTerminalCredential(c),
+		ShellIntegration: &shellIntegration,
 	}
 
 	TerminalSessionsMutex.Lock()
@@ -115,7 +129,7 @@ func RequestTerminal(c *gin.Context) {
 	go pumpBrowserFrames(id, conn)
 	// assigned 让浏览器先拿到 request_id，此后任何一侧掉线都能用它重连。
 	notifyAssigned(conn, id)
-	if !dispatchTerminalRequest(uuid, id) {
+	if !dispatchTerminalRequest(uuid, id, shellIntegration) {
 		closeSession(id)
 		return
 	}
