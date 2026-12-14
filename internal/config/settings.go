@@ -21,6 +21,7 @@ type Settings struct {
 	// (逗号分隔的 IP 或 CIDR)。为空表示不信任任何代理头，ClientIP 一律取
 	// 连接的真实源地址。也可用环境变量 KOMARI_TRUSTED_PROXIES 覆盖。
 	TrustedProxies string `json:"trusted_proxies" default:""`
+	MCPEnabled     bool   `json:"mcp_enabled" default:"false"` // 是否启用 MCP 服务，默认关闭
 	EulaAccepted   bool   `json:"eula_accepted" default:"false"`
 	BaseScriptsURLKey      string `json:"base_scripts_url" default:""`
 	// GeoIP 配置
@@ -60,6 +61,7 @@ const (
 	ScriptDomainKey           = "script_domain"
 	SendIpAddrToGuestKey      = "send_ip_addr_to_guest"
 	SSRFProtectionEnabledKey  = "ssrf_protection_enabled"
+	MCPEnabledKey             = "mcp_enabled"
 	EulaAcceptedKey           = "eula_accepted"
 	BaseScriptsURLKey         = "base_scripts_url"
 	GeoIpEnabledKey           = "geo_ip_enabled"
