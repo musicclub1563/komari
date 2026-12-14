@@ -62,9 +62,10 @@ runs:
         # followed it, plus the dependency bumps that cleared npm audit, the
         # traffic ledger admin UI, the modular dashboard layout, and the
         # server list search, plus the step-up 2FA and multi API key UI, the
-        # terminal workbench overhaul with lazy Monaco and HTML preview, and
-        # the IP2Location.io GeoIP option.
-        PINNED_REF: "99a7c04dd51fba6360d925abb63a31facf235c07"
+        # terminal workbench overhaul with lazy Monaco and HTML preview, the
+        # IP2Location.io GeoIP option, and the shell integration settings with
+        # smart tab titles and hover details.
+        PINNED_REF: "fec7d9eaa9ce74d61d1df014f2907218de7d77e1"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
