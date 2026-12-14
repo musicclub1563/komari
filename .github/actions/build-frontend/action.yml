@@ -64,8 +64,10 @@ runs:
         # server list search, plus the step-up 2FA and multi API key UI, the
         # terminal workbench overhaul with lazy Monaco and HTML preview, the
         # IP2Location.io GeoIP option, the shell integration settings with
-        # smart tab titles and hover details, and the InternetData GeoIP option.
-        PINNED_REF: "943d4c338f203967f4b213195886bc3488ed0b5e"
+        # smart tab titles and hover details, the InternetData GeoIP option,
+        # and the MCP toggle with API key data masking and per-session
+        # terminal retention.
+        PINNED_REF: "5b28369e9f3e358aeafb04195630e30915750579"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
