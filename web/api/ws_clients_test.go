@@ -211,8 +211,13 @@ func TestClientsExpiredSessionLosesHiddenAccess(t *testing.T) {
 	assertVisibility(t, requestClients(t, conn, "get"), hiddenUUID, true)
 
 	past := time.Now().UTC().Add(-time.Minute)
+	// 会话令牌在库里以哈希形式存储，按原始 cookie 值匹配不到任何行。
+	storedSession := session
+	if !accounts.IsHashedSessionToken(storedSession) {
+		storedSession = accounts.HashSessionToken(storedSession)
+	}
 	if err := dbcore.GetDBInstance().Model(&models.Session{}).
-		Where("session = ?", session).
+		Where("session = ?", storedSession).
 		Update("expires", past).Error; err != nil {
 		t.Fatalf("expire session: %v", err)
 	}

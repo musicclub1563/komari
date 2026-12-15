@@ -5,8 +5,47 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
+
+func TestAdminDBQueryEnforcesReadOnlyAndEngineProtection(t *testing.T) {
+	// Ensure main DB is initialized.
+	_ = dbcore.GetDBInstance()
+	userMeta := &rpc.ContextMeta{
+		Principal: rpc.NewUserPrincipal("admin-dbquery-test"),
+	}
+
+	// Legitimate read-only SELECT succeeds for interactive user.
+	resp := Dispatch(context.Background(), userMeta, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		ID:      1,
+		Method:  "admin:dbQuery",
+		Params:  map[string]any{"database": "main", "sql": "SELECT 42 AS answer"},
+	})
+	if resp.Error != nil {
+		t.Fatalf("read-only SELECT failed: %+v", resp.Error)
+	}
+
+	// Write DML is rejected at validation layer.
+	writeResp := Dispatch(context.Background(), userMeta, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		ID:      2,
+		Method:  "admin:dbQuery",
+		Params:  map[string]any{"database": "main", "sql": "UPDATE users SET two_factor = ''"},
+	})
+	if writeResp.Error == nil || writeResp.Error.Code != rpc.InvalidParams {
+		t.Fatalf("write query via admin:dbQuery got %+v, want InvalidParams", writeResp)
+	}
+
+	// Engine-level read-only handle also rejects DML even when called directly.
+	rows, release, err := dbcore.QueryReadOnlyContext(context.Background(), "CREATE TABLE should_not_exist (id INT)")
+	if err == nil {
+		_ = rows.Close()
+		release()
+		t.Fatal("dbcore.QueryReadOnlyContext allowed DDL write statement")
+	}
+}
 
 func TestEnsureReadOnlyStatementAcceptsQueries(t *testing.T) {
 	for _, statement := range []string{

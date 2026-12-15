@@ -66,10 +66,10 @@ func init() {
 	rpc.MarkPluginForbidden("admin:dbExec")
 	RegisterWithGroupAndMeta("dbQuery", rpc.RoleAdmin, adminDBQuery, &rpc.MethodMeta{
 		Name:    "admin:dbQuery",
-		Summary: "Execute a SQL query against the main or metrics database",
+		Summary: "Execute a read-only SQL query against the main or metrics database (interactive admin session only)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
-			{Name: "sql", Type: "string", Required: true, Description: "SQL query to execute"},
+			{Name: "sql", Type: "string", Required: true, Description: "Read-only SQL query to execute"},
 			{Name: "args", Type: "any[]", Description: "Positional SQL parameters"},
 			{Name: "limit", Type: "number", Description: "Maximum rows to return (default 1000, max 10000)"},
 		},
@@ -77,7 +77,7 @@ func init() {
 	})
 	RegisterWithGroupAndMeta("dbExec", rpc.RoleAdmin, adminDBExec, &rpc.MethodMeta{
 		Name:    "admin:dbExec",
-		Summary: "Execute a SQL statement against the main or metrics database",
+		Summary: "Execute a SQL statement against the main or metrics database (interactive admin session + 2FA)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
 			{Name: "sql", Type: "string", Required: true, Description: "SQL statement to execute"},
@@ -85,9 +85,10 @@ func init() {
 		},
 		Returns: "{ database: string, driver: string, rows_affected: number, last_insert_id: number | null }",
 	})
+	rpc.MarkSensitive("admin:dbExec")
 	RegisterWithGroupAndMeta("dbTables", rpc.RoleAdmin, adminDBTables, &rpc.MethodMeta{
 		Name:    "admin:dbTables",
-		Summary: "List tables in the main or metrics database",
+		Summary: "List tables in the main or metrics database (interactive admin session only)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
 		},
@@ -101,6 +102,8 @@ func adminDBQuery(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 		return nil, rpcErr
 	}
 	// 查询入口只读：否则它可以绕过 dbExec 的写入语义与审计，直接修改数据。
+	// 这是本分支更严格的白名单校验（拒绝 WITH/PRAGMA/多语句/写关键字），
+	// 与上游新增的引擎级只读连接（QueryReadOnlyContext）形成双层防线。
 	if err := ensureReadOnlyStatement(statement); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
@@ -570,14 +573,10 @@ func listDatabaseTables(ctx context.Context, target string) (databaseTablesRespo
 func openDatabaseRows(ctx context.Context, target, statement string, args ...any) (*sql.Rows, metricstore.Driver, func(), error) {
 	switch target {
 	case databaseTargetMain:
-		db, err := dbcore.GetDBInstance().DB()
-		if err != nil {
-			return nil, "", nil, err
-		}
-		rows, err := db.QueryContext(ctx, statement, args...)
-		return rows, metricstore.DriverSQLite, func() {}, err
+		rows, release, err := dbcore.QueryReadOnlyContext(ctx, statement, args...)
+		return rows, metricstore.DriverSQLite, release, err
 	case databaseTargetMetrics:
-		return metricstore.QueryContext(ctx, statement, args...)
+		return metricstore.QueryReadOnlyContext(ctx, statement, args...)
 	default:
 		return nil, "", nil, fmt.Errorf("unsupported database target: %s", target)
 	}

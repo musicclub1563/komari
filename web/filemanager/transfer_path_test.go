@@ -125,7 +125,11 @@ func sessionPath(id string) (string, bool) {
 
 func persistedSessionPath(t *testing.T, id string) string {
 	t.Helper()
-	data, err := os.ReadFile(uploadSessionPath(id))
+	sessionFile, err := uploadSessionPath(id)
+	if err != nil {
+		t.Fatalf("resolve persisted session path: %v", err)
+	}
+	data, err := os.ReadFile(sessionFile)
 	if err != nil {
 		t.Fatalf("persisted session missing: %v", err)
 	}
