@@ -312,6 +312,9 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 	_ = stdoutWriter.Close()
 	_ = stderrWriter.Close()
 	_ = native.Set(vm, child, "pid", cmd.Process.Pid)
+	stopped := make(chan struct{})
+	var stopOnce sync.Once
+	stopPumps := func() { stopOnce.Do(func() { close(stopped) }) }
 	resourceID := m.runtime.AddResource(func() {
 		cancel()
 		_ = killChildProcess(cmd.Process)
@@ -319,11 +322,10 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 		// reported when a surviving grandchild holds the pipes.
 		_ = stdoutReader.Close()
 		_ = stderrReader.Close()
+		stopPumps()
 	})
 	if resourceID == 0 {
 		_ = stdin.Close()
-		_ = stdoutReader.Close()
-		_ = stderrReader.Close()
 		go func() {
 			_ = cmd.Wait()
 		}()
@@ -363,8 +365,8 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 	}))
 	var output sync.WaitGroup
 	output.Add(2)
-	m.pipeChildOutput(vm, stdoutReader, stdout, options.encoding, &output)
-	m.pipeChildOutput(vm, stderrReader, stderr, options.encoding, &output)
+	m.pipeChildOutput(vm, stdoutReader, stdout, options.encoding, &output, stopped)
+	m.pipeChildOutput(vm, stderrReader, stderr, options.encoding, &output, stopped)
 	go func() {
 		// Wait returns when the direct child exits: stdout/stderr are files we
 		// own, so exec does not copy them and does not wait for the pipes to
@@ -496,7 +498,7 @@ func childCallback(args []moejs.Value) moejs.Value {
 	}
 	return moejs.Undefined()
 }
-func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *engine.Object, encoding string, done *sync.WaitGroup) {
+func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *engine.Object, encoding string, done *sync.WaitGroup, stopped <-chan struct{}) {
 	push, _ := checkedFunction(native.Get(vm, stream, "push"))
 	setEncoding, _ := checkedFunction(native.Get(vm, stream, "setEncoding"))
 	if encoding != "" && !native.IsNil(setEncoding) {
@@ -509,8 +511,7 @@ func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *en
 			count, err := reader.Read(data)
 			if count > 0 {
 				chunk := append([]byte(nil), data[:count]...)
-				delivered := make(chan struct {
-				})
+				delivered := make(chan struct{})
 				if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 					defer close(delivered)
 					_ = m.runtime.RunJob(vm, "child_process stream", func() error {
@@ -520,7 +521,11 @@ func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *en
 				}) {
 					return
 				}
-				<-delivered
+				select {
+				case <-delivered:
+				case <-stopped:
+					return
+				}
 			}
 			if err != nil {
 				m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
