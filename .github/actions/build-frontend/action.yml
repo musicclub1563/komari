@@ -66,8 +66,9 @@ runs:
         # IP2Location.io GeoIP option, the shell integration settings with
         # smart tab titles and hover details, the InternetData GeoIP option,
         # and the MCP toggle with API key data masking and per-session
-        # terminal retention, plus the OAuth 2FA login and binding flow.
-        PINNED_REF: "e15e024c60e48449abf9e20d449c7ed4bff4c8ef"
+        # terminal retention, the OAuth 2FA login and binding flow, and the
+        # MCP OAuth 2.1 consent/grants UI with the traffic reset time picker.
+        PINNED_REF: "6e22a701b365cc8040506dbea81b59ba098fa413"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
