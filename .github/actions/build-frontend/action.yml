@@ -68,8 +68,9 @@ runs:
         # and the MCP toggle with API key data masking and per-session
         # terminal retention, the OAuth 2FA login and binding flow, and the
         # MCP OAuth 2.1 consent/grants UI with the traffic reset time picker,
-        # and the terminal desktop shell with file explorer and batch actions.
-        PINNED_REF: "ac2a719ab5e4a3f8e4e33a8213f39d191706e4a5"
+        # and the terminal desktop shell with file explorer and batch actions,
+        # plus the dependency bumps for dompurify/i18next advisories.
+        PINNED_REF: "c41dab6fe6b4ba68bf1e7e164b8ca7c16e856b6b"
         INPUT_REF: ${{ inputs.ref }}
         REPO: ${{ inputs.repository }}
       run: |
