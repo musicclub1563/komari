@@ -223,6 +223,11 @@ func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool
 }
 
 func UploadV2RPC(c *gin.Context) {
+	uuid, ok := clientUUIDFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, v2.Error(nil, -32001, "invalid token", nil))
+		return
+	}
 	bytesBody, err := readMaybeCompressedBody(c.Request)
 	if err != nil {
 		if errors.Is(err, errAgentBodyTooLarge) {
@@ -235,11 +240,6 @@ func UploadV2RPC(c *gin.Context) {
 	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
-		return
-	}
-	uuid, ok := clientUUIDFromContext(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, v2.Error(req.ID, -32001, "invalid token", nil))
 		return
 	}
 	resp := handleV2RPC(uuid, req, true, true)

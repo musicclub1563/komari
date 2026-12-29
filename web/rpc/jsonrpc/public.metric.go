@@ -387,7 +387,6 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 
 type publicPingMetricAggregateGroups struct {
 	Avg, Min, Max, Last, P50, P99, StdDev, Loss map[string][]metricstore.AggregatePoint
-	LossAvailable                               bool
 }
 
 func buildPingMetricGroups(latency map[metricstore.Aggregation][]metricstore.AggregatePoint, lossPts []metricstore.AggregatePoint) map[string]publicPingMetricAggregateGroups {
@@ -417,18 +416,9 @@ func buildPingMetricGroups(latency map[metricstore.Aggregation][]metricstore.Agg
 	res := make(map[string]publicPingMetricAggregateGroups, len(entities))
 	for eid := range entities {
 		el := loss[eid]
-		hasLoss := false
-		for _, pts := range el {
-			for _, pt := range pts {
-				if pt.Count > 0 {
-					hasLoss = true
-					break
-				}
-			}
-		}
 		res[eid] = publicPingMetricAggregateGroups{
 			Avg: avg[eid], Min: minimum[eid], Max: maximum[eid], Last: last[eid],
-			P50: p50[eid], P99: p99[eid], StdDev: stddev[eid], Loss: el, LossAvailable: hasLoss,
+			P50: p50[eid], P99: p99[eid], StdDev: stddev[eid], Loss: el,
 		}
 	}
 	return res
@@ -453,11 +443,16 @@ func publicPingStatsFromAggregateGroups(entityID string, g publicPingMetricAggre
 		if total == 0 {
 			continue
 		}
-		lossRate, valid, approx := computePingLoss(g.Avg[tid], g.Loss[tid], total, g.LossAvailable)
+		lossRate, valid, approx := computePingLoss(g.Avg[tid], g.Loss[tid], total)
 		avg := weightedAvg(g.Avg[tid], true)
-		p50 := weightedAvg(g.P50[tid], true)
-		p99 := weightedAvg(g.P99[tid], true)
-		stddev := weightedAvg(g.StdDev[tid], false)
+		var p50, p99 *float64
+		if len(g.P50[tid]) == 1 && len(g.P99[tid]) == 1 {
+			p50 = positiveExtremum(g.P50[tid], false)
+			p99 = positiveExtremum(g.P99[tid], true)
+		} else {
+			p50, p99 = metricstore.PingPercentiles(g.P50[tid])
+		}
+		stddev := pooledPingStdDev(g.Avg[tid], g.StdDev[tid])
 		latest := latestPositive(g.Last[tid])
 		if latest == nil {
 			latest = latestPositive(g.Avg[tid])
@@ -471,8 +466,8 @@ func publicPingStatsFromAggregateGroups(entityID string, g publicPingMetricAggre
 		if task, ok := taskMap[tid]; ok {
 			stat.Name, stat.Type, stat.Interval = task.Name, task.Type, task.Interval
 		}
-		if p50 != nil && p99 != nil && *p50 > 0 && *p99 >= *p50 {
-			stat.P99P50Ratio = (*p99 - *p50) / max(min(*p50, 50.0), 10.0)
+		if valid > 0 && p50 != nil && p99 != nil {
+			stat.P99P50Ratio = tasks.PingVolatility(*p50, *p99)
 		}
 		out = append(out, stat)
 	}
@@ -657,11 +652,11 @@ func sumPointCount(pts []metricstore.AggregatePoint) int {
 	return total
 }
 
-func computePingLoss(latPts, lossPts []metricstore.AggregatePoint, total int, hasLoss bool) (float64, int, bool) {
+func computePingLoss(latPts, lossPts []metricstore.AggregatePoint, total int) (float64, int, bool) {
 	if total <= 0 {
-		return 0, 0, !hasLoss
+		return 0, 0, true
 	}
-	if hasLoss {
+	if sumPointCount(lossPts) == total {
 		lossCount := 0.0
 		for _, p := range lossPts {
 			if p.Count > 0 {
@@ -669,7 +664,7 @@ func computePingLoss(latPts, lossPts []metricstore.AggregatePoint, total int, ha
 			}
 		}
 		lost := min(int(math.Round(lossCount)), total)
-		return lossCount / float64(total) * 100, total - lost, false
+		return float64(lost) / float64(total) * 100, total - lost, false
 	}
 	lost, valid := 0, 0
 	for _, p := range latPts {
@@ -679,7 +674,8 @@ func computePingLoss(latPts, lossPts []metricstore.AggregatePoint, total int, ha
 		if p.Value < 0 {
 			lost += p.Count
 		} else {
-			valid += p.Count
+			lost += p.Count - p.ValidCount()
+			valid += p.ValidCount()
 		}
 	}
 	return float64(lost) / float64(total) * 100, valid, true
@@ -699,6 +695,46 @@ func weightedAvg(pts []metricstore.AggregatePoint, skipNeg bool) *float64 {
 		return nil
 	}
 	v := sum / float64(count)
+	return &v
+}
+
+// Combine population variances with the between-bucket mean differences.
+func pooledPingStdDev(means, deviations []metricstore.AggregatePoint) *float64 {
+	type bucketKey struct {
+		bucket time.Time
+		series string
+	}
+	key := func(p metricstore.AggregatePoint) bucketKey {
+		id := p.SeriesIdentity
+		if id == nil {
+			id = metricstore.NewSeriesIdentity(p.EntityID, p.Tags)
+		}
+		return bucketKey{p.Bucket, id.Key()}
+	}
+	byBucket := make(map[bucketKey]metricstore.AggregatePoint, len(means))
+	for _, p := range means {
+		byBucket[key(p)] = p
+	}
+	var count, mean, m2 float64
+	for _, p := range deviations {
+		n := float64(p.ValidCount())
+		if n <= 0 {
+			continue
+		}
+		mp, ok := byBucket[key(p)]
+		if !ok || mp.ValidCount() != p.ValidCount() || mp.Value < 0 || p.Value < 0 {
+			return nil
+		}
+		delta := mp.Value - mean
+		nextCount := count + n
+		m2 += n*p.Value*p.Value + delta*delta*count*n/nextCount
+		mean += delta * n / nextCount
+		count = nextCount
+	}
+	if count == 0 {
+		return nil
+	}
+	v := math.Sqrt(max(0.0, m2/count))
 	return &v
 }
 

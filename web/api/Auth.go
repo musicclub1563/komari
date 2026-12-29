@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -193,10 +194,68 @@ func hasTempAccess(c *gin.Context) bool {
 	return err == nil && expireAt >= time.Now().Unix()
 }
 
-// maxClientTokenProbeBytes bounds how much of a request body the identity
-// stage may inspect while looking for an agent token. The probe is restored to
-// the request stream, so downstream handlers still see the full body.
-const maxClientTokenProbeBytes = 64 << 10
+const (
+	// maxClientTokenBodyBytes caps how much of a non-GET request body
+	// IdentityMiddleware will peek for a legacy JSON {"token":...} credential.
+	maxClientTokenBodyBytes int64 = 64 << 10 // 64 KiB
+	// maxSensitiveBodyPeekBytes caps how much of a non-GET JSON body
+	// sensitive 2FA/recovery helpers will peek before restoring the stream.
+	maxSensitiveBodyPeekBytes int64 = 1 << 20 // 1 MiB
+)
+
+type restoredReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func mayCarryJSONBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.Body == http.NoBody ||
+		r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+		return false
+	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return false
+		}
+		mediaType = strings.ToLower(mediaType)
+		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+			return false
+		}
+	}
+	return true
+}
+
+// peekJSONObjectBody reads at most maxBytes of c.Request.Body while restoring
+// the full unread stream via io.MultiReader so large or streaming requests are
+// never buffered into memory or truncated.
+func peekJSONObjectBody(c *gin.Context, maxBytes int64) ([]byte, bool) {
+	if c == nil || c.Request == nil || !mayCarryJSONBody(c.Request) {
+		return nil, false
+	}
+	if c.Request.ContentLength > maxBytes {
+		return nil, false
+	}
+	originalBody := c.Request.Body
+	prefix, err := io.ReadAll(io.LimitReader(originalBody, maxBytes+1))
+	if len(prefix) > 0 {
+		c.Request.Body = &restoredReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(prefix), originalBody),
+			Closer: originalBody,
+		}
+	}
+	if err != nil || len(prefix) == 0 || int64(len(prefix)) > maxBytes {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(prefix)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	return trimmed, true
+}
 
 func extractClientToken(c *gin.Context) string {
 	if token := c.Query("token"); token != "" {
@@ -207,38 +266,17 @@ func extractClientToken(c *gin.Context) string {
 		return token
 	}
 
-	// 旧版 agent 仍可能把 token 放在 JSON body 里。这里只读取有界前缀再拼回
-	// 剩余流：既保留兼容性，又不会让匿名请求在身份阶段把任意大的 body
-	// （此前可复现 16 MiB）整包缓冲进内存。
-	if c.Request.Method == http.MethodGet || c.Request.Body == nil {
+	bodyBytes, ok := peekJSONObjectBody(c, maxClientTokenBodyBytes)
+	if !ok {
 		return ""
 	}
-	original := c.Request.Body
-	prefix, err := io.ReadAll(io.LimitReader(original, maxClientTokenProbeBytes))
-	if err != nil {
-		// 读取失败时把已读部分尽量还原，交由后续 handler 报错。
-		c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), original))
-		return ""
-	}
-	c.Request.Body = &restoredBody{
-		Reader: io.MultiReader(bytes.NewReader(prefix), original),
-		Closer: original,
-	}
-
 	var body struct {
 		Token string `json:"token"`
 	}
-	if json.Unmarshal(prefix, &body) == nil {
+	if json.Unmarshal(bodyBytes, &body) == nil {
 		return body.Token
 	}
 	return ""
-}
-
-// restoredBody re-attaches the already-read prefix to the remaining stream and
-// keeps the original closer, so handlers can read and close the body normally.
-type restoredBody struct {
-	io.Reader
-	io.Closer
 }
 
 func isApiKeyValid(apiKey string) bool {

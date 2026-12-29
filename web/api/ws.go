@@ -70,6 +70,10 @@ func hiddenClientUUIDs() (map[string]bool, error) {
 	return hidden, nil
 }
 
+// publicClientsWSMaxFrameBytes caps inbound messages on the public /api/clients
+// WebSocket, which only accepts short "get" / "get <uuid>" commands.
+const publicClientsWSMaxFrameBytes int64 = 4 << 10 // 4 KiB
+
 func GetClients(c *gin.Context) {
 	// 升级到ws
 	if !IsWebSocketUpgrade(c) {
@@ -83,6 +87,7 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(publicClientsWSMaxFrameBytes)
 
 	// 请求
 	for {

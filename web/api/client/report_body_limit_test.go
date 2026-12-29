@@ -7,25 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/web/api"
 )
-
-func TestMain(m *testing.M) {
-	gin.SetMode(gin.TestMode)
-	flags.DatabaseType = "sqlite"
-	flags.DatabaseFile = "file:komari_client_body_limit_test?mode=memory&cache=shared"
-	_ = dbcore.GetDBInstance()
-	os.Exit(m.Run())
-}
 
 type v2UploadFixture struct {
 	server *httptest.Server

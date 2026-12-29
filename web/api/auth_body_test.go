@@ -10,19 +10,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// countingReadCloser records how many bytes a component consumed from a body.
-type countingReadCloser struct {
+// countingBodyReader records how many bytes a component consumed from a body.
+type countingBodyReader struct {
 	reader io.Reader
 	read   int
 }
 
-func (c *countingReadCloser) Read(p []byte) (int, error) {
+func (c *countingBodyReader) Read(p []byte) (int, error) {
 	n, err := c.reader.Read(p)
 	c.read += n
 	return n, err
 }
 
-func (c *countingReadCloser) Close() error { return nil }
+func (c *countingBodyReader) Close() error { return nil }
 
 // TestExtractClientTokenProbesBodyWithinBound guards the identity stage: a
 // 16 MiB anonymous POST used to be fully buffered before any handler or size
@@ -33,7 +33,7 @@ func TestExtractClientTokenProbesBodyWithinBound(t *testing.T) {
 
 	const size = 16 << 20
 	payload := bytes.Repeat([]byte("a"), size)
-	body := &countingReadCloser{reader: bytes.NewReader(payload)}
+	body := &countingBodyReader{reader: bytes.NewReader(payload)}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/clients/v2/rpc", nil)
 	c.Request.Body = body
@@ -41,8 +41,10 @@ func TestExtractClientTokenProbesBodyWithinBound(t *testing.T) {
 	if token := extractClientToken(c); token != "" {
 		t.Fatalf("expected no token from body, got %q", token)
 	}
-	if body.read > maxClientTokenProbeBytes {
-		t.Fatalf("identity stage read %d body bytes, want at most %d", body.read, maxClientTokenProbeBytes)
+	// peekJSONObjectBody 为了识别超限会多读 1 字节（maxBytes+1）。
+	limit := maxClientTokenBodyBytes + 1
+	if int64(body.read) > limit {
+		t.Fatalf("identity stage read %d body bytes, want at most %d", body.read, limit)
 	}
 
 	rest, err := io.ReadAll(c.Request.Body)

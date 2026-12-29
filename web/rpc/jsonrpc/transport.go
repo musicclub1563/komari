@@ -18,24 +18,6 @@ import (
 	"github.com/komari-monitor/komari/web/api"
 )
 
-// maxJSONBodyBytes bounds JSON request bodies that are buffered in memory.
-// Large payloads (file transfers, backups, chunked uploads) use dedicated REST
-// endpoints and are not read here.
-const maxJSONBodyBytes = 8 << 20
-
-// readLimitedJSONBody buffers a request body up to maxJSONBodyBytes. The limit
-// is enforced by MaxBytesReader before the first read, so it also covers chunked
-// bodies and requests without a Content-Length header.
-func readLimitedJSONBody(c *gin.Context) ([]byte, error) {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxJSONBodyBytes)
-	return io.ReadAll(c.Request.Body)
-}
-
-func isBodyTooLarge(err error) bool {
-	var tooLarge *http.MaxBytesError
-	return errors.As(err, &tooLarge)
-}
-
 // OnRpcRequest 是 /api/rpc2 的统一入口：GET 升级为 WebSocket，POST 处理单条/批量 JSON-RPC。
 func OnRpcRequest(c *gin.Context) {
 	// GET -> WebSocket
@@ -118,18 +100,34 @@ func headerOrQueryTwoFACode(c *gin.Context) string {
 	return ""
 }
 
+const (
+	// maxRPCRequestBodyBytes caps authenticated HTTP POST /api/rpc2 and bridged
+	// JSON-RPC bodies (sized to fit max 4 MiB base64 admin:fileWrite payloads).
+	maxRPCRequestBodyBytes int64 = 8 << 20 // 8 MiB
+	// maxAnonymousRPCRequestBodyBytes caps unauthenticated public /api/rpc2 HTTP bodies.
+	maxAnonymousRPCRequestBodyBytes int64 = 64 << 10 // 64 KiB
+	// maxRPCWSFrameBytes caps authenticated /api/rpc2 WebSocket frames.
+	maxRPCWSFrameBytes int64 = 8 << 20 // 8 MiB
+	// maxAnonymousRPCWSFrameBytes caps unauthenticated public /api/rpc2 WebSocket frames.
+	maxAnonymousRPCWSFrameBytes int64 = 64 << 10 // 64 KiB
+)
+
 func serveWebSocket(c *gin.Context) {
-	conn, err := api.UpgradeSafeConnWithLimit(c, api.MaxRPCMessageBytes, api.EnableWebSocketCompression)
+	// 握手时的身份只用于确定连接是否以已认证主体建立，以及选择读帧上限
+	// （匿名 64 KiB，已认证 8 MiB）。后续每条消息都会按当前凭据重新识别，
+	// 不能把这份 meta 当作会话期内的授权凭据。
+	initial := buildContextMeta(c)
+	authenticated := isAuthenticatedPrincipal(initial.Principal)
+	frameLimit := maxAnonymousRPCWSFrameBytes
+	if authenticated {
+		frameLimit = maxRPCWSFrameBytes
+	}
+	conn, err := api.UpgradeSafeConnWithLimit(c, frameLimit, api.EnableWebSocketCompression)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
 	}
 	defer conn.Close()
-
-	// 握手时的身份只用于确定连接是否以已认证主体建立。后续每条消息都会按
-	// 当前凭据重新识别，不能把这份 meta 当作会话期内的授权凭据。
-	initial := buildContextMeta(c)
-	authenticated := isAuthenticatedPrincipal(initial.Principal)
 
 	for {
 		var req rpc.JsonRpcRequest
@@ -179,9 +177,16 @@ func buildLiveContextMeta(c *gin.Context) *rpc.ContextMeta {
 }
 
 func servePost(c *gin.Context) {
-	body, err := readLimitedJSONBody(c)
+	meta := buildContextMeta(c)
+	maxBodyBytes := maxRPCRequestBodyBytes
+	if meta == nil || meta.Principal == nil || meta.Principal.Type == rpc.PrincipalAnonymous {
+		maxBodyBytes = maxAnonymousRPCRequestBodyBytes
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		if isBodyTooLarge(err) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, rpc.ErrorResponse(nil, rpc.InvalidRequest, "request body too large", nil))
 			return
 		}
@@ -193,7 +198,6 @@ func servePost(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, jerr.Response())
 		return
 	}
-	meta := buildContextMeta(c)
 
 	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
 	for _, rreq := range requests {
