@@ -58,7 +58,11 @@ func (a *App) runGuideServer(controller guideController, cfg guideServerConfig) 
 		r.NoRoute(guideNoRoute(cfg.pagePath, cfg.missingAPI, handlers))
 	})
 
-	server := &http.Server{Addr: a.listenAddr, Handler: r}
+	server := &http.Server{
+		Addr:              a.listenAddr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	a.engine = r
 	a.server = server
 	serverErr := make(chan error, 1)

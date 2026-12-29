@@ -564,9 +564,22 @@ func UpdateTheme(c *gin.Context) {
 	// 3. 用户提供的新URL下载
 	// 4. 用户提供的GitHub仓库信息，获取最新release下载
 
-	// 临时文件名
-	tempFile := filepath.Join(os.TempDir(), "downloaded_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
+	// 临时文件名使用 os.CreateTemp 生成不可预测的路径（权限 0600），避免
+	// 共享临时目录中的固定文件名被其他用户抢占或覆盖。
+	tempHandle, err := os.CreateTemp("", "komari-theme-*.zip")
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		return
+	}
+	tempFile := tempHandle.Name()
+	if _, err := tempHandle.Write(themeData); err != nil {
+		tempHandle.Close()
+		os.Remove(tempFile)
+		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		return
+	}
+	if err := tempHandle.Close(); err != nil {
+		os.Remove(tempFile)
 		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}
@@ -691,9 +704,21 @@ func ImportTheme(c *gin.Context) {
 		return
 	}
 
-	// 保存到临时文件
-	tempFile := filepath.Join(os.TempDir(), "import_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
+	// 保存到临时文件（不可预测路径 + 0600 权限）
+	tempHandle, err := os.CreateTemp("", "komari-theme-*.zip")
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		return
+	}
+	tempFile := tempHandle.Name()
+	if _, err := tempHandle.Write(themeData); err != nil {
+		tempHandle.Close()
+		os.Remove(tempFile)
+		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+		return
+	}
+	if err := tempHandle.Close(); err != nil {
+		os.Remove(tempFile)
 		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}

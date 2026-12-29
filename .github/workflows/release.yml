@@ -20,7 +20,7 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  GO_VERSION: "1.27.3"
+  GO_VERSION: "1.27.5"
   ZIG_VERSION: "0.14.1"
 
 # Releases are isolated per tag: publishing a new tag never cancels another
